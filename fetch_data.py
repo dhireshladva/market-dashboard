@@ -64,7 +64,7 @@ FUTURES    = ['ES=F','NQ=F','RTY=F','YM=F']
 METALS     = ['GC=F','SI=F','HG=F','PL=F','PA=F']
 ENERGY     = ['CL=F','NG=F']
 GLOBAL_IDX = ['^N225','^KS11','^NSEI','000001.SS','000300.SS','^HSI','^FTSE','^FCHI','^GDAXI']
-YIELDS     = ['^TNX','^TYX']
+YIELDS     = ['2YY=F','^TNX','^TYX']   # 2YY=F = 2-Year Treasury yield (Yahoo)
 DX_VIX     = ['DX-Y.NYB','^VIX']
 CRYPTO_YF  = ['BTC-USD','ETH-USD','SOL-USD','XRP-USD']
 
@@ -95,7 +95,7 @@ TICKER_REMAP = {
     'ES=F':'ES1!', 'NQ=F':'NQ1!', 'RTY=F':'RTY1!', 'YM=F':'YM1!',
     'GC=F':'GC1!', 'SI=F':'SI1!', 'HG=F':'HG1!', 'PL=F':'PL1!', 'PA=F':'PA1!',
     'CL=F':'CL1!', 'NG=F':'NG1!',
-    '^TNX':'US10Y', '^TYX':'US30Y',
+    '2YY=F':'US2Y', '^TNX':'US10Y', '^TYX':'US30Y',
     'DX-Y.NYB':'DX-Y.NYB', '^VIX':'CBOE:VIX',
     'BTC-USD':'BTC','ETH-USD':'ETH','SOL-USD':'SOL','XRP-USD':'XRP',
 }
@@ -779,12 +779,14 @@ def fetch_all(prices_only=False):
         for yf_sym in YIELDS:
             rec = raw.get(yf_sym)
             if rec:
-                yield_map = {'^TNX': 'US10Y', '^TYX': 'US30Y'}
+                yield_map = {'2YY=F': 'US2Y', '^TNX': 'US10Y', '^TYX': 'US30Y'}
                 rec['sym'] = yield_map.get(yf_sym, rec['sym'])
                 output['yields'].append(rec)
-        rec_2y = fetch_treasury_2y()
-        if rec_2y:
-            output['yields'].insert(0, rec_2y)
+        # FRED / Treasury.gov only as a backup if Yahoo didn't return the 2-year
+        if not any(y.get('sym') == 'US2Y' for y in output['yields']):
+            rec_2y = fetch_treasury_2y()
+            if rec_2y:
+                output['yields'].insert(0, rec_2y)
 
     # Ensure dxvix order: DXY first, VIX second
     if output['dxvix']:

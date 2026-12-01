@@ -155,41 +155,93 @@ def fetch_batch_massive(tickers):
 
 # ── 2-YEAR TREASURY YIELD ───────────────────────────────────────────────────────────────────────────────
 def fetch_treasury_2y():
+    """US 2-Year Treasury yield with a year of daily history, so it gets the same
+    1D / 1W / 52W / YTD / 5D figures as the 10Y and 30Y. Tries several free sources in turn."""
+    import pandas as _pd
+    ua = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'}
+    year_ago = datetime.datetime.utcnow() - datetime.timedelta(days=400)
+
+    def _from_series(pairs, source):
+        pairs = sorted({d: v for d, v in pairs if v is not None}.items())
+        if len(pairs) < 10:
+            raise ValueError(f"only {len(pairs)} points")
+        idx = _pd.DatetimeIndex([p[0] for p in pairs])
+        vals = [float(p[1]) for p in pairs]
+        df = _pd.DataFrame({'Close': vals, 'High': vals}, index=idx)
+        rec = extract_metrics(df, 'US2Y')
+        rec['sym'] = 'US2Y'
+        print(f"  \u2713 US2Y = {rec['price']}% ({source}, {len(pairs)} days)")
+        return rec
+
+    def _num(x):
+        try:
+            x = str(x).replace('%', '').strip()
+            return float(x) if x not in ('', '.', 'N/A') else None
+        except Exception:
+            return None
+
+    # 1) CNBC chart data
     try:
-        url = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2'
-        resp = requests.get(url, timeout=15, headers={'User-Agent': 'Mozilla/5.0'})
-        resp.raise_for_status()
-        reader = csv.reader(StringIO(resp.text))
-        rows = list(reader)
-        rate = None
-        for row in reversed(rows[1:]):
-            if len(row) == 2 and row[1] not in ('.', '', 'VALUE'):
-                rate = float(row[1])
-                break
-        if rate is not None:
-            print(f"  \u2713 US2Y = {rate}% (FRED)")
-            return {'sym': 'US2Y', 'price': round(rate, 4), 'd1': 0.0, 'w1': 0.0, 'hi52': 0.0, 'ytd': 0.0, 'spark': [0.0]*5}
+        r = requests.get('https://ts-api.cnbc.com/harmony/app/charts/1Y.json?symbol=US2Y', timeout=25, headers=ua)
+        r.raise_for_status()
+        bars = (r.json().get('barData') or {}).get('priceBars') or []
+        pairs = []
+        for b in bars:
+            ts = b.get('tradeTimeinMills') or b.get('tradeTimeInMills')
+            if ts:
+                d = datetime.datetime.utcfromtimestamp(int(ts) / 1000)
+            else:
+                d = datetime.datetime.strptime(str(b.get('tradeTime'))[:8], '%Y%m%d')
+            pairs.append((d, _num(b.get('close'))))
+        return _from_series(pairs, 'CNBC')
     except Exception as e:
-        print(f"  FRED CSV failed: {e}")
+        print(f"  US2Y via CNBC failed: {e}")
+
+    # 2) Stooq daily CSV
     try:
+        r = requests.get('https://stooq.com/q/d/l/?s=2yusy.b&i=d', timeout=25, headers=ua)
+        r.raise_for_status()
+        rows = list(csv.reader(StringIO(r.text)))
+        hdr = [h.strip().lower() for h in rows[0]]
+        i_d, i_c = hdr.index('date'), hdr.index('close')
+        pairs = [(datetime.datetime.strptime(x[i_d], '%Y-%m-%d'), _num(x[i_c]))
+                 for x in rows[1:] if len(x) > i_c]
+        pairs = [p for p in pairs if p[0] >= year_ago]
+        return _from_series(pairs, 'Stooq')
+    except Exception as e:
+        print(f"  US2Y via Stooq failed: {e}")
+
+    # 3) FRED (St. Louis Fed), longer timeout
+    try:
+        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2&cosd={year_ago.strftime('%Y-%m-%d')}"
+        r = requests.get(url, timeout=60, headers=ua)
+        r.raise_for_status()
+        rows = list(csv.reader(StringIO(r.text)))
+        pairs = [(datetime.datetime.strptime(x[0], '%Y-%m-%d'), _num(x[1])) for x in rows[1:] if len(x) == 2]
+        return _from_series(pairs, 'FRED')
+    except Exception as e:
+        print(f"  US2Y via FRED failed: {e}")
+
+    # 4) US Treasury daily yield curve CSV (this year + last year)
+    try:
+        pairs = []
         now = datetime.datetime.utcnow()
-        url = ("https://home.treasury.gov/resource-center/data-chart-center/"
-               "interest-rates/pages/xml?data=daily_treasury_yield_curve"
-               f"&field_tdr_date_value={now.strftime('%Y%m')}")
-        resp = requests.get(url, timeout=15)
-        resp.raise_for_status()
-        ns_m = 'http://schemas.microsoft.com/ado/2007/08/dataservices/metadata'
-        ns_d = 'http://schemas.microsoft.com/ado/2007/08/dataservices'
-        root = ET.fromstring(resp.content)
-        entries = root.findall(f'.//{{{ns_m}}}properties')
-        if entries:
-            val = entries[-1].find(f'{{{ns_d}}}BC_2YEAR')
-            if val is not None and val.text:
-                rate = float(val.text)
-                print(f"  \u2713 US2Y = {rate}% (Treasury XML)")
-                return {'sym': 'US2Y', 'price': round(rate, 4), 'd1': 0.0, 'w1': 0.0, 'hi52': 0.0, 'ytd': 0.0, 'spark': [0.0]*5}
+        for yr in (now.year - 1, now.year):
+            url = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+                   f"daily-treasury-rates.csv/{yr}/all?type=daily_treasury_yield_curve"
+                   f"&field_tdr_date_value={yr}&page&_format=csv")
+            r = requests.get(url, timeout=60, headers=ua)
+            r.raise_for_status()
+            rows = list(csv.reader(StringIO(r.text)))
+            hdr = [h.strip() for h in rows[0]]
+            i_c = hdr.index('2 Yr')
+            for x in rows[1:]:
+                if len(x) > i_c:
+                    pairs.append((datetime.datetime.strptime(x[0], '%m/%d/%Y'), _num(x[i_c])))
+        pairs = [p for p in pairs if p[0] >= year_ago]
+        return _from_series(pairs, 'Treasury.gov')
     except Exception as e:
-        print(f"  Treasury XML failed: {e}")
+        print(f"  US2Y via Treasury.gov failed: {e}")
     return None
 
 # ── MASSIVE TREASURY YIELDS ─────────────────────────────────────────────────────────────────────────────
